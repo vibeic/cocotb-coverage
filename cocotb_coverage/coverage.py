@@ -37,6 +37,10 @@ Classes:
 * :class:`CoverCross` - a cover cross of cover points.
 * :class:`CoverCheck` - a cover point which checks only a pass/fail condition.
 
+Exceptions:
+
+* :class:`IllegalBinHitError` - raised when an illegal bin has been sampled.
+
 Functions:
 
 * :func:`~.coverage_section` - allows for convenient definition of multiple
@@ -52,6 +56,29 @@ import itertools
 import warnings
 import copy
 import threading
+
+
+class IllegalBinHitError(Exception):
+    """Raised when a value matching an illegal bin has been sampled.
+
+    Illegal bins are declared with the ``il_bins`` argument of
+    :class:`CoverPoint` or :class:`CoverCross`. They never contribute to the
+    coverage size - hitting one is a verification error, not coverage.
+
+    Attributes:
+        item_name (str): name of the coverage primitive which was sampled.
+        bin: the illegal bin which has been matched.
+        value: the sampled value which matched the illegal bin.
+    """
+
+    def __init__(self, item_name, bin, value):
+        self.item_name = item_name
+        self.bin = bin
+        self.value = value
+        super(IllegalBinHitError, self).__init__(
+            "Illegal bin %s of '%s' hit by the sampled value %s" %
+            (str(bin), item_name, str(value))
+        )
 
 class CoverageDB(dict):
     """ Class (singleton) containing coverage database.
@@ -412,6 +439,64 @@ class CoverItem(object):
         """
         return self._at_least
 
+    @property
+    def illegal_hits(self):
+        """Return illegal bins associated with the number of times they have
+        been hit.
+
+        For a :class:`CoverItem` (cover group) the illegal hits of all children
+        are aggregated. An empty dictionary means no illegal bin has ever been
+        sampled, which is the only acceptable result of a passing test.
+
+        Returns:
+            dict: dictionary associating number of hits with a particular
+            illegal bins.
+        """
+        hits = {}
+        for child in self._children:
+            for bin, cnt in child.illegal_hits.items():
+                hits[bin] = hits.get(bin, 0) + cnt
+        return hits
+
+
+def _hashable(bin):
+    """Return a dictionary-key usable representation of a bin.
+
+    Bins may be arbitrary objects, including unhashable ones (e.g. lists). Such
+    bins are represented by their string form when used as a key.
+
+    Args:
+        bin: a bin object.
+
+    Returns:
+        the bin itself if it is hashable, its ``str()`` otherwise.
+    """
+    try:
+        hash(bin)
+    except TypeError:
+        return str(bin)
+    return bin
+
+
+def _x_bin_matches(pattern, x_bin):
+    """Check whether a cross-bin matches a cross-bin pattern.
+
+    A ``None`` element of the pattern is a wildcard matching any value at that
+    position.
+
+    Args:
+        pattern: a cross-bin pattern (tuple), possibly containing ``None``.
+        x_bin: a cross-bin (tuple) to be matched.
+
+    Returns:
+        bool: ``True`` if the cross-bin matches the pattern.
+    """
+    for ii in range(0, len(x_bin)):
+        if pattern[ii] is not None:
+            if pattern[ii] != x_bin[ii]:
+                return False
+    return True
+
 
 class CoverPoint(CoverItem):
     """Class used to create coverage points as decorators.
@@ -443,6 +528,20 @@ class CoverPoint(CoverItem):
             as covered (by default ``1``).
         inj (bool, optional): "injection" feature, defines that only one
             bin can be matched at single sampling (default ``True``).
+        ign_bins (list, optional): a list of bins to be ignored. Ignored bins
+            are removed from the ``bins`` list, so they are counted neither in
+            the ``CoverPoint`` size nor in its coverage, and they are never
+            sampled. Bins are matched by equality (not by ``rel``).
+        il_bins (list, optional): a list of illegal bins. An illegal bin is
+            *not* a part of the coverage model (it does not contribute to the
+            size), it is an error condition: whenever a sampled value matches
+            an illegal bin (using ``rel``), the hit is recorded in
+            :meth:`illegal_hits` and, unless ``raise_on_illegal`` is disabled,
+            an :class:`IllegalBinHitError` is raised.
+        raise_on_illegal (bool, optional): defines the illegal bin policy - if
+            ``True`` (default), an :class:`IllegalBinHitError` is raised as
+            soon as an illegal bin is hit; if ``False``, the hit is only
+            recorded in :meth:`illegal_hits` so that the test may fail later.
 
     Example:
 
@@ -466,19 +565,47 @@ class CoverPoint(CoverItem):
     ... )
     >>> def decorated_func1(self, arg1, arg2):
     ...     ...
+
+    >>> @coverage.CoverPoint( # cover (arg) == 0, 1, 3 (3 bins, 2 is ignored)
+    ...     name = "top.parent.coverpoint4",
+    ...     bins = list(range(4)),
+    ...     ign_bins = [2],
+    ...     il_bins = [7] # sampling 7 raises an IllegalBinHitError
+    ... )
+    >>> def decorated_func2(self, arg):
+    ...     ...
     """
 
     # conditional Object creation, only if name not already registered
     def __new__(cls, name, vname=None, xf=None, rel=None, bins=[],
-                bins_labels=None, weight=1, at_least=1, inj=False):
+                bins_labels=None, weight=1, at_least=1, inj=False,
+                ign_bins=[], il_bins=[], raise_on_illegal=True):
         if name in coverage_db:
             return coverage_db[name]
         else:
             return super(CoverPoint, cls).__new__(cls)
 
     def __init__(self, name, vname=None, xf=None, rel=None, bins=[],
-                 bins_labels=None, weight=1, at_least=1, inj=True):
+                 bins_labels=None, weight=1, at_least=1, inj=True,
+                 ign_bins=[], il_bins=[], raise_on_illegal=True):
         if not name in coverage_db:
+            # drop the ignored bins - they must contribute neither to the size
+            # nor to the coverage; keep the labels list consistent with them.
+            # Done before the object is registered in the coverage_db, so that
+            # a rejected definition does not pollute the trie.
+            if len(ign_bins) != 0:
+                if (bins_labels is not None) and (len(bins_labels) != len(bins)):
+                    raise Exception("Length of bins and bins_labels must be \
+                                     equal")
+                kept = [ii for ii in range(len(bins))
+                        if not any(bins[ii] == ign for ign in ign_bins)]
+                if len(kept) == 0:
+                    raise Exception("All CoverPoint bins have been ignored \
+                                     (ign_bins)")
+                if bins_labels is not None:
+                    bins_labels = [bins_labels[ii] for ii in kept]
+                bins = [bins[ii] for ii in kept]
+
             CoverItem.__init__(self, name)
             if self._parent is None:
                 raise Exception("CoverPoint must have a parent \
@@ -489,6 +616,11 @@ class CoverPoint(CoverItem):
                                  equal")
 
             self._bins_labels = bins_labels
+            self._ign_bins = list(ign_bins)
+            self._il_bins = list(il_bins)
+            self._raise_on_illegal = raise_on_illegal
+            self._illegal_hits = OrderedDict.fromkeys(
+                [_hashable(ii) for ii in il_bins], 0)
 
             self._transformation = xf
             self._vname = vname
@@ -569,6 +701,17 @@ class CoverPoint(CoverItem):
             else:
                 result = self._transformation(*cb_args)
 
+            # an illegal bin match is an error, not coverage - check it first
+            # so that a raising policy cannot be masked by regular sampling
+            illegal_hit = None
+            for il_bin in self._il_bins:
+                if self._relation(result, il_bin):
+                    self._illegal_hits[_hashable(il_bin)] += 1
+                    if illegal_hit is None:
+                        illegal_hit = il_bin
+            if (illegal_hit is not None) and self._raise_on_illegal:
+                raise IllegalBinHitError(self._name, illegal_hit, result)
+
             # compare function result using relation function with matching
             # bins
             for bin in self._hits:
@@ -611,6 +754,10 @@ class CoverPoint(CoverItem):
             return dict(zip(self._bins_labels, list(self._hits.values())))
         return self._hits
 
+    @property
+    def illegal_hits(self):
+        return dict(self._illegal_hits)
+
 
 class CoverCross(CoverItem):
     """Class used to create coverage crosses as decorators.
@@ -628,6 +775,17 @@ class CoverCross(CoverItem):
         weight (int, optional): a ``CoverCross`` weight (by default ``1``).
         at_least (int, optional): the number of hits per bin to be considered
             as covered (by default ``1``).
+        il_bins (list, optional): a list of illegal cross-bins. As with
+            ``ign_bins``, a ``None`` element is a wildcard matching any value
+            at that position. Illegal cross-bins are removed from the coverage
+            model (they contribute neither to the size nor to the coverage);
+            sampling one records a hit in :meth:`illegal_hits` and, unless
+            ``raise_on_illegal`` is disabled, raises an
+            :class:`IllegalBinHitError`.
+        raise_on_illegal (bool, optional): defines the illegal bin policy - if
+            ``True`` (default), an :class:`IllegalBinHitError` is raised as
+            soon as an illegal cross-bin is hit; if ``False``, the hit is only
+            recorded in :meth:`illegal_hits`.
 
     Example:
 
@@ -653,13 +811,15 @@ class CoverCross(CoverItem):
     """
 
     # conditional Object creation, only if name not already registered
-    def __new__(cls, name, items=[], ign_bins=[], weight=1, at_least=1):
+    def __new__(cls, name, items=[], ign_bins=[], weight=1, at_least=1,
+                il_bins=[], raise_on_illegal=True):
         if name in coverage_db:
             return coverage_db[name]
         else:
             return super(CoverCross, cls).__new__(cls)
 
-    def __init__(self, name, items=[], ign_bins=[], weight=1, at_least=1):
+    def __init__(self, name, items=[], ign_bins=[], weight=1, at_least=1,
+                 il_bins=[], raise_on_illegal=True):
         if not name in coverage_db:
             CoverItem.__init__(self, name)
             if self._parent is None:
@@ -670,6 +830,10 @@ class CoverCross(CoverItem):
             self._at_least = at_least
             # equality operator is the defult ignore bins matching relation
             self._items = items
+            self._il_bins = list(il_bins)
+            self._raise_on_illegal = raise_on_illegal
+            self._illegal_hits = OrderedDict.fromkeys(
+                [_hashable(ii) for ii in il_bins], 0)
 
             bins_lists = []
             for cp_names in self._items:
@@ -679,15 +843,11 @@ class CoverCross(CoverItem):
             # a map of cross-bins, key is a tuple of bins Cartesian product
             self._hits = dict.fromkeys(itertools.product(*bins_lists), 0)
 
-            # remove ignore bins from _hits map if relation is true
+            # remove ignore bins and illegal bins from the _hits map - neither
+            # of them is a part of the coverage model
             for x_bin in list(self._hits.keys()):
-                for ignore_bins in ign_bins:
-                    remove = True
-                    for ii in range(0, len(x_bin)):
-                        if ignore_bins[ii] is not None:
-                            if (ignore_bins[ii] != x_bin[ii]):
-                                remove = False
-                    if remove and (x_bin in self._hits):
+                for excl_bin in itertools.chain(ign_bins, self._il_bins):
+                    if _x_bin_matches(excl_bin, x_bin) and (x_bin in self._hits):
                         del self._hits[x_bin]
 
             self._size = self._weight * len(self._hits)
@@ -709,13 +869,23 @@ class CoverCross(CoverItem):
 
             # a list of hit cross-bins, key is a tuple of bins Cartesian
             # product
+            illegal_hit = None
             for x_bin_hit in list(itertools.product(*hit_lists)):
+                for il_bin in self._il_bins:
+                    if _x_bin_matches(il_bin, x_bin_hit):
+                        self._illegal_hits[_hashable(il_bin)] += 1
+                        if illegal_hit is None:
+                            illegal_hit = (il_bin, x_bin_hit)
                 if x_bin_hit in self._hits:
                     self._hits[x_bin_hit] += 1
                     self._new_hits.append(x_bin_hit)
                     # check bins callbacks
                     if x_bin_hit in self._bins_callbacks:
                         self._bins_callbacks[x_bin_hit]()
+
+            if (illegal_hit is not None) and self._raise_on_illegal:
+                raise IllegalBinHitError(
+                    self._name, illegal_hit[0], illegal_hit[1])
 
             # notify parent about new coverage level
             self._parent._update_coverage(self.coverage - current_coverage)
@@ -740,6 +910,10 @@ class CoverCross(CoverItem):
     @property
     def detailed_coverage(self):
         return self._hits
+
+    @property
+    def illegal_hits(self):
+        return dict(self._illegal_hits)
 
 
 class CoverCheck(CoverItem):
