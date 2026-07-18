@@ -537,91 +537,115 @@ class Randomized(object):
             # add constraint
             problem.addConstraint(self._implConstraints[rvars], rvars)
 
-        # solve problem
-        solutions = problem.getSolutions()
+        # --- fast path: no distribution weighting on the constrained
+        # variables -> step 3 collapses to a uniform choice over the full
+        # hard-constraint solution set. Materialising that set
+        # (problem.getSolutions()) is O(|solutions|) memory and OOMs on
+        # wide domains, so stream the solver output and reservoir-sample a
+        # single uniform solution in O(1) memory. The distribution-weighted
+        # path below still needs the full set.
+        _simple_distr_on_constrained = any(
+            v in constrainedVars for v in self._simpleDistributions)
+        if (constrainedVars
+                and not self._implDistributions
+                and not _simple_distr_on_constrained):
+            solution = None
+            _count = 0
+            for _sol in problem.getSolutionIter():
+                _count += 1
+                # Algorithm R, reservoir size 1: keep the current solution
+                # with probability 1/_count -> uniform over all solutions.
+                if random.randrange(_count) == 0:
+                    solution = _sol
+            if _count == 0:
+                raise Exception("Could not resolve implicit constraints!")
+            solution = dict(solution) if solution is not None else {}
+        else:
+            # solve problem
+            solutions = problem.getSolutions()
 
-        if (len(solutions) == 0) & (len(constrainedVars) > 0):
-            raise Exception("Could not resolve implicit constraints!")
+            if (len(solutions) == 0) & (len(constrainedVars) > 0):
+                raise Exception("Could not resolve implicit constraints!")
 
-        # step 3: calculate implicit distributions for all random variables
-        # except simple distributions
+            # step 3: calculate implicit distributions for all random variables
+            # except simple distributions
 
-        # all variables that have defined distribution functions
-        distrVars = []
-        # solutions with applied distribution weights - list of maps VARIABLE
-        # -> VALUE
-        dsolutions = []
+            # all variables that have defined distribution functions
+            distrVars = []
+            # solutions with applied distribution weights - list of maps VARIABLE
+            # -> VALUE
+            dsolutions = []
 
-        # add all variables that have defined distribution functions
-        for dvars in self._implDistributions:
             # add all variables that have defined distribution functions
-            for dvar in dvars:
-                if dvar not in distrVars:
-                    distrVars.append(dvar)
+            for dvars in self._implDistributions:
+                # add all variables that have defined distribution functions
+                for dvar in dvars:
+                    if dvar not in distrVars:
+                        distrVars.append(dvar)
 
-        # all variables that have defined distributions but unconstrained
-        ducVars = [var for var in distrVars if var not in constrainedVars]
+            # all variables that have defined distributions but unconstrained
+            ducVars = [var for var in distrVars if var not in constrainedVars]
 
-        # list of domains of random unconstrained variables
-        ducDomains = [randVariables[var] for var in ducVars]
+            # list of domains of random unconstrained variables
+            ducDomains = [randVariables[var] for var in ducVars]
 
-        # Cartesian product of above
-        ducSolutions = list(itertools.product(*ducDomains))
+            # Cartesian product of above
+            ducSolutions = list(itertools.product(*ducDomains))
 
-        # merge solutions: constrained ones and all possible distribution
-        # values
-        for sol in solutions:
-            for ducsol in ducSolutions:
-                dsol = dict(sol)
-                jj = 0
-                for var in ducVars:
-                    dsol[var] = ducsol[jj]
-                    jj += 1
-                dsolutions.append(dsol)
+            # merge solutions: constrained ones and all possible distribution
+            # values
+            for sol in solutions:
+                for ducsol in ducSolutions:
+                    dsol = dict(sol)
+                    jj = 0
+                    for var in ducVars:
+                        dsol[var] = ducsol[jj]
+                        jj += 1
+                    dsolutions.append(dsol)
 
-        dsolution_weights = []
-        dsolutions_reduced = []
+            dsolution_weights = []
+            dsolutions_reduced = []
 
-        for dsol in dsolutions:  # take each solution
-            weight = 1.0
-            # for all defined implicit distributions
-            for dstr in self._implDistributions:
-                f_idstr = self._implDistributions[dstr]
-                f_id_args = inspect.signature(f_idstr).parameters
-                # all variables in solution we need to calculate weight
-                f_id_callvals = []
-                for f_id_arg in f_id_args:  # for each variable name
-                    if f_id_arg in dsol:  # if exists in solution
-                        f_id_callvals.append(dsol[f_id_arg])
-                    else:  # get as non-random variable
-                        f_id_callvals.append(getattr(self, f_id_arg))
-                # update weight of the solution - call distribution function
-                weight = weight * f_idstr(*f_id_callvals)
-            # do the same for simple distributions
-            for dstr in self._simpleDistributions:
-                # but only if variable is already in the solution
-                # if it is not, it will be calculated in step 4
-                if dstr in sol:
-                    f_sdstr = self._simpleDistributions[dstr]
-                    f_sd_args = inspect.signature(f_sdstr).parameters
+            for dsol in dsolutions:  # take each solution
+                weight = 1.0
+                # for all defined implicit distributions
+                for dstr in self._implDistributions:
+                    f_idstr = self._implDistributions[dstr]
+                    f_id_args = inspect.signature(f_idstr).parameters
                     # all variables in solution we need to calculate weight
-                    f_sd_callvals = []
-                    for f_sd_arg in f_sd_args:  # for each variable name
-                        if f_sd_arg in dsol:  # if exists in solution
-                            f_sd_callvals.append(dsol[f_sd_arg])
+                    f_id_callvals = []
+                    for f_id_arg in f_id_args:  # for each variable name
+                        if f_id_arg in dsol:  # if exists in solution
+                            f_id_callvals.append(dsol[f_id_arg])
                         else:  # get as non-random variable
-                            f_sd_callvals.append(getattr(self, f_sd_arg))
-                    # update weight of the solution - call distribution
-                    # function
-                    weight = weight * f_sdstr(*f_sd_callvals)
-            if (weight > 0.0):
-                dsolution_weights.append(weight)
-                # remove solutions with weight = 0
-                dsolutions_reduced.append(dsol)
+                            f_id_callvals.append(getattr(self, f_id_arg))
+                    # update weight of the solution - call distribution function
+                    weight = weight * f_idstr(*f_id_callvals)
+                # do the same for simple distributions
+                for dstr in self._simpleDistributions:
+                    # but only if variable is already in the solution
+                    # if it is not, it will be calculated in step 4
+                    if dstr in sol:
+                        f_sdstr = self._simpleDistributions[dstr]
+                        f_sd_args = inspect.signature(f_sdstr).parameters
+                        # all variables in solution we need to calculate weight
+                        f_sd_callvals = []
+                        for f_sd_arg in f_sd_args:  # for each variable name
+                            if f_sd_arg in dsol:  # if exists in solution
+                                f_sd_callvals.append(dsol[f_sd_arg])
+                            else:  # get as non-random variable
+                                f_sd_callvals.append(getattr(self, f_sd_arg))
+                        # update weight of the solution - call distribution
+                        # function
+                        weight = weight * f_sdstr(*f_sd_callvals)
+                if (weight > 0.0):
+                    dsolution_weights.append(weight)
+                    # remove solutions with weight = 0
+                    dsolutions_reduced.append(dsol)
 
-        solution_choice = self._weighted_choice(
-            dsolutions_reduced, dsolution_weights)
-        solution = solution_choice if solution_choice is not None else {}
+            solution_choice = self._weighted_choice(
+                dsolutions_reduced, dsolution_weights)
+            solution = solution_choice if solution_choice is not None else {}
 
         # step 4: calculate simple distributions for remaining random variables
         for dvar in randVariables:
