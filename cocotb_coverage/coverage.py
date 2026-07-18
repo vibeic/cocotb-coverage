@@ -47,6 +47,8 @@ Functions:
 * :func:`~.coverage_section` - allows for convenient definition of multiple
   coverage items and combines them into a single decorator.
 * :func:`~.merge_coverage` - merges coverage files in XML or YAML format.
+* :func:`~.merge_coverage_parallel` - merges coverage files using a
+  multiprocessing tree-reduce.
 """
 
 from functools import wraps
@@ -1516,6 +1518,123 @@ def merge_coverage(logger, merged_file_name, *files):
                     update_parent(elem, coverage_upd) # update cover recursively
 
     merge()
+
+
+def _merge_chunk(args):
+    """Merge one chunk of coverage files into a single output file.
+
+    This is the ``map`` step of :func:`~.merge_coverage_parallel`. It is a
+    module-level function (and not a closure) so that it can be pickled and
+    dispatched to a worker process.
+
+    Args:
+        args (tuple): a ``(output_filename, files)`` tuple.
+
+    Returns:
+        str: the output filename.
+    """
+    out, files = args
+    merge_coverage(lambda *_: None, out, *files)
+    return out
+
+
+def merge_coverage_parallel(logger, merged_file_name, *files, processes=None,
+                            chunk_size=None, work_dir=None):
+    """Merge coverage metrics in XML or YAML format using a tree-reduce.
+
+    Functionally identical to :func:`~.merge_coverage`, but the merge is
+    performed as a map-reduce over a pool of worker processes instead of a
+    single serial left fold. The files are split into chunks which are merged
+    concurrently, and the partial results are merged again round by round until
+    a single database remains, which is written to ``merged_file_name``.
+
+    The result is *identical* to the serial merge: the coverage level of a bin
+    is a function of the total number of hits it received, which does not
+    depend on the order or the grouping in which the databases were combined.
+
+    This is worth using for large regression rollups (many seeds, one
+    testbench), where the serial merge becomes a tail-latency bottleneck. For a
+    handful of files the process startup cost dominates, so the function falls
+    back to the serial :func:`~.merge_coverage`.
+
+    Args:
+        logger (func): a logger function.
+        merged_file_name (str): output filename.
+        *files ((multiple) str): filenames to merge coverage from.
+        processes (int, optional): the number of worker processes (by default
+            ``os.cpu_count()``).
+        chunk_size (int, optional): the number of databases merged by a single
+            worker task. By default one chunk per worker process, which keeps
+            every worker busy in the first round while writing the fewest
+            possible intermediate databases - each extra round costs an
+            additional parse and serialization of every partial result, which
+            is the dominant overhead of the tree-reduce.
+        work_dir (str, optional): directory for the intermediate partial
+            merges (by default a temporary directory, removed afterwards).
+
+    Example:
+
+    >>> # merge 64 per-seed coverage databases on 8 cores
+    >>> merge_coverage_parallel(print, 'merged.xml', *seed_files, processes=8)
+    """
+    import os
+    import shutil
+    import tempfile
+    from concurrent.futures import ProcessPoolExecutor
+
+    files = list(files)
+    if len(files) == 0:
+        raise ValueError('Coverage merger got no files to merge')
+
+    if (chunk_size is not None) and (chunk_size < 2):
+        raise ValueError('Coverage merger chunk_size must be at least 2')
+
+    if processes is None:
+        processes = os.cpu_count() or 1
+
+    if chunk_size is None:
+        # one chunk per worker - a single parallel round plus a final reduce
+        chunk_size = max(2, -(-len(files) // max(processes, 1)))
+
+    # a serial merge is cheaper than spawning a process pool for a single task
+    if processes < 2 or len(files) <= chunk_size:
+        return merge_coverage(logger, merged_file_name, *files)
+
+    suffix = os.path.splitext(merged_file_name)[1]
+    own_work_dir = work_dir is None
+    if own_work_dir:
+        work_dir = tempfile.mkdtemp(prefix='cocotb_coverage_merge_')
+    else:
+        os.makedirs(work_dir, exist_ok=True)
+
+    round_no = 0
+    try:
+        with ProcessPoolExecutor(max_workers=processes) as executor:
+            while len(files) > 1:
+                chunks = [files[ii:ii + chunk_size]
+                          for ii in range(0, len(files), chunk_size)]
+                tasks = []
+                # a chunk of one is already merged - carry it to the next round
+                carried = [chunk[0] for chunk in chunks if len(chunk) == 1]
+                for idx, chunk in enumerate(chunks):
+                    if len(chunk) > 1:
+                        out = os.path.join(
+                            work_dir, 'merge_r%d_c%d%s' % (round_no, idx,
+                                                           suffix))
+                        tasks.append((out, chunk))
+                logger('Merge round %d: %d parallel partial merges' %
+                       (round_no, len(tasks)))
+                files = list(executor.map(_merge_chunk, tasks)) + carried
+                round_no += 1
+
+        # the reduce produced a single database - publish it under the
+        # requested name
+        shutil.copyfile(files[0], merged_file_name)
+        logger('Saving coverage database as %s' % merged_file_name)
+    finally:
+        if own_work_dir:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
 
 # deprecated
 
