@@ -52,6 +52,7 @@ Functions:
 * :func:`~.load_coverage` - reads an exported coverage database back.
 * :func:`~.coverage_closure` - measures the closure of an exported or merged
   coverage database and lists the bins which are still uncovered.
+* :func:`~.rank_coverage` - ranks coverage runs by their unique contribution.
 """
 
 from functools import wraps
