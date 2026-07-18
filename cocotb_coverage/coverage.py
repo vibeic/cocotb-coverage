@@ -35,6 +35,7 @@ Classes:
   created automatically.
 * :class:`CoverPoint` - a cover point with bins.
 * :class:`CoverCross` - a cover cross of cover points.
+* :class:`CoverTransition` - a cover point matching ordered value sequences.
 * :class:`CoverCheck` - a cover point which checks only a pass/fail condition.
 
 Exceptions:
@@ -49,7 +50,7 @@ Functions:
 """
 
 from functools import wraps
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import inspect
 import operator
 import itertools
@@ -914,6 +915,234 @@ class CoverCross(CoverItem):
     @property
     def illegal_hits(self):
         return dict(self._illegal_hits)
+
+
+class CoverTransition(CoverItem):
+    """Class used to create transition (sequence) cover points as decorators.
+
+    While a :class:`CoverPoint` matches a value sampled at a *single* sampling
+    event, a ``CoverTransition`` matches an ordered sequence of values sampled
+    at *successive* sampling events - the equivalent of a SystemVerilog
+    transition bin (``bins t = (0 => 1 => 2);``). It is the natural way of
+    covering FSM state transitions.
+
+    Each bin is a sequence (tuple or list) of the same length ``N``. The last
+    ``N`` sampled values are kept in a sliding window and matched element-wise
+    against every bin according to the rule ``rel(sampled[i], bin[i]) == True``
+    for all ``i``. Sampling starts contributing once ``N`` values have been
+    collected, and the window slides by one value per sampling event, so
+    overlapping sequences are matched.
+
+    Args:
+        name (str): a ``CoverTransition`` path and name, defining its position
+            in a coverage trie.
+        vname (str, optional): a name of the variable to be covered (use this
+            only when covering a *single* variable in the decorated function
+            signature).
+        xf (func, optional): a transformation function which transforms
+            arguments of the decorated function into the sampled value. If
+            ``vname`` and ``xf`` are not defined, sampled is a single input
+            argument (if only one exists) or a tuple (if multiple exist). Note
+            that the ``self`` argument is *always* removed from the argument
+            list.
+        bins (list): a list of sequences (each of the same length >= 2) to be
+            matched.
+        bins_labels (list, optional): a list of labels (str) associated with
+            defined bins. Both lists lengths must match.
+        rel (func, optional): a relation function which defines the element
+            matching relation (by default, the equality operator ``==``).
+        weight (int, optional): a ``CoverTransition`` weight (by default
+            ``1``).
+        at_least (int, optional): the number of hits per bins to be considered
+            as covered (by default ``1``).
+        inj (bool, optional): "injection" feature, defines that only one
+            bin can be matched at single sampling (default ``True``).
+
+    Example:
+
+    >>> @coverage.CoverTransition( # cover the FSM reset-request-ack sequence
+    ...     name = "top.parent.transition1",
+    ...     vname = "state",
+    ...     bins = [("IDLE", "REQ", "ACK"), ("IDLE", "REQ", "IDLE")]
+    ... )
+    >>> def sample_state(self, state):
+    ...     ...
+    >>> # after sample_state("IDLE"), sample_state("REQ"), sample_state("ACK")
+    >>> # the bin ("IDLE", "REQ", "ACK") is hit once
+    """
+
+    # conditional Object creation, only if name not already registered
+    def __new__(cls, name, vname=None, xf=None, rel=None, bins=[],
+                bins_labels=None, weight=1, at_least=1, inj=True):
+        if name in coverage_db:
+            return coverage_db[name]
+        else:
+            return super(CoverTransition, cls).__new__(cls)
+
+    def __init__(self, name, vname=None, xf=None, rel=None, bins=[],
+                 bins_labels=None, weight=1, at_least=1, inj=True):
+        if not name in coverage_db:
+            # validate the transition bins before the object is registered in
+            # the coverage_db, so that a rejected definition does not pollute
+            # the trie
+            if len(bins) == 0:
+                raise Exception("CoverTransition must define at least one \
+                                 transition bin")
+
+            if (bins_labels is not None) and (len(bins_labels) != len(bins)):
+                raise Exception("Length of bins and bins_labels must be \
+                                 equal")
+
+            length = len(bins[0])
+            if length < 2:
+                raise Exception("CoverTransition bins must be sequences of at \
+                                 least 2 elements")
+            for bin in bins:
+                if len(bin) != length:
+                    raise Exception("All CoverTransition bins must be \
+                                     sequences of equal length")
+
+            CoverItem.__init__(self, name)
+            if self._parent is None:
+                raise Exception("CoverTransition must have a parent \
+                                 (parent.CoverTransition)")
+
+            self._length = length
+            self._bins_labels = bins_labels
+            self._transformation = xf
+            self._vname = vname
+
+            # equality operator is the default element matching relation
+            self._relation = rel if rel is not None else operator.eq
+            self._weight = weight
+            self._at_least = at_least
+            self._injection = inj
+
+            # bins are stored as tuples, so that lists may be used as well
+            bins = [tuple(bin) for bin in bins]
+            self._hits = OrderedDict.fromkeys(bins, 0)
+
+            # sliding window of the last self._length sampled values
+            self._history = deque(maxlen=self._length)
+
+            #make a map assigning label to the bin
+            if self._bins_labels is not None:
+                self._labels_bins = dict(zip(bins, bins_labels))
+
+            # determines whether decorated a bound method
+            self._decorates_method = None
+            # determines whether transformation function is a bound method
+            self._trans_is_method = None
+            self._size = self._weight * len(self._hits)
+            self._parent._update_size(self._size)
+
+            self._new_hits = []  # list of bins hit per single function call
+
+    def reset_history(self):
+        """Drop the sampled values history.
+
+        Call this whenever the sampled values stop being consecutive (e.g.
+        between two independent packets or after a DUT reset), so that a
+        transition is not falsely matched across the discontinuity.
+        """
+        self._history.clear()
+
+    def __call__(self, f):
+        @wraps(f)
+        def _wrapped_function(*cb_args, **cb_kwargs):
+
+            if len(cb_kwargs) > 0:
+                raise Exception("Use of keyword args in sampling function call is not supported.")
+
+            # if transformation function not defined, simply return arguments
+            if self._transformation is None:
+                if self._vname is None:
+                    def dummy_f(*cb_args):  # return a tuple or single object
+                        if len(cb_args) > 1:
+                            return cb_args
+                        else:
+                            return cb_args[0]
+                # if vname defined, match it to the decroated function args
+                else:
+                    arg_names = list(inspect.signature(f).parameters)
+                    idx = arg_names.index(self._vname)
+
+                    def dummy_f(*cb_args):
+                        return cb_args[idx]
+
+                self._transformation = dummy_f
+
+            # for the first time only check if decorates method in the class
+            if self._decorates_method is None:
+                self._decorates_method = False
+                for x in inspect.getmembers(cb_args[0]):
+                    if '__func__' in dir(x[1]):
+                        # compare decorated function name with class functions
+                        self._decorates_method = \
+                            f.__name__ == x[1].__func__.__name__
+                        if self._decorates_method:
+                            break
+
+            # for the first time only check if a transformation function is a
+            # method
+            if self._trans_is_method is None:
+                self._trans_is_method = "self" in inspect.signature(
+                    self._transformation).parameters
+
+            current_coverage = self.coverage
+            self._new_hits = []
+
+            # if function is bound then remove "self" from the arguments list
+            if self._decorates_method ^ self._trans_is_method:
+                result = self._transformation(*cb_args[1:])
+            else:
+                result = self._transformation(*cb_args)
+
+            self._history.append(result)
+
+            # match the sampled sequence only once the window is full
+            if len(self._history) == self._length:
+                sampled = tuple(self._history)
+                for bin in self._hits:
+                    if all(self._relation(sampled[ii], bin[ii])
+                           for ii in range(self._length)):
+                        self._hits[bin] += 1
+                        if self._bins_labels is not None:
+                            self._new_hits.append(self._labels_bins[bin])
+                        else:
+                            self._new_hits.append(bin)
+                        # check bins callbacks
+                        if bin in self._bins_callbacks:
+                            self._bins_callbacks[bin]()
+                        # if injective function, continue through all bins
+                        if self._injection:
+                            break
+
+            # notify parent about new coverage level
+            self._parent._update_coverage(self.coverage - current_coverage)
+
+            # check threshold callbacks
+            for ii in self._threshold_callbacks:
+                if (ii > 100 * current_coverage / self.size
+                        and ii <= 100 * self.coverage / self.size):
+                    self._threshold_callbacks[ii]()
+
+            return f(*cb_args, **cb_kwargs)
+        return _wrapped_function
+
+    @property
+    def coverage(self):
+        coverage = self._size
+        for ii in self._hits:
+            if self._hits[ii] < self._at_least:
+                coverage -= self._weight
+        return coverage
+
+    @property
+    def detailed_coverage(self):
+        if self._bins_labels is not None:
+            return dict(zip(self._bins_labels, list(self._hits.values())))
+        return self._hits
 
 
 class CoverCheck(CoverItem):
