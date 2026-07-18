@@ -49,6 +49,9 @@ Functions:
 * :func:`~.merge_coverage` - merges coverage files in XML or YAML format.
 * :func:`~.merge_coverage_parallel` - merges coverage files using a
   multiprocessing tree-reduce.
+* :func:`~.load_coverage` - reads an exported coverage database back.
+* :func:`~.coverage_closure` - measures the closure of an exported or merged
+  coverage database and lists the bins which are still uncovered.
 """
 
 from functools import wraps
@@ -1634,6 +1637,176 @@ def merge_coverage_parallel(logger, merged_file_name, *files, processes=None,
     finally:
         if own_work_dir:
             shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def load_coverage(filename):
+    """Load a coverage database from an XML or YAML document.
+
+    Reads back a database written by :meth:`CoverageDB.export_to_xml`,
+    :meth:`CoverageDB.export_to_yaml`, :func:`~.merge_coverage` or
+    :func:`~.merge_coverage_parallel`, and returns it in a format-independent
+    form. This is the inverse of the exporters: the live
+    :data:`coverage_db` only ever describes the coverage of the *current*
+    process, so measuring closure over a whole regression requires reading the
+    merged database back.
+
+    Only the leaf items (those carrying bins) are returned - the cover groups
+    above them are pure aggregates and are recomputed by
+    :func:`~.coverage_closure`.
+
+    Args:
+        filename (str): a coverage database in XML or YAML format.
+
+    Returns:
+        dict: a dictionary mapping the absolute item name to a dictionary with
+        the ``weight`` and ``at_least`` attributes of the item and its
+        ``bins`` (a dictionary of bin -> number of hits).
+
+    Example:
+
+    >>> db = load_coverage('merged.xml')
+    >>> db['top.covergroup1.coverpoint1']['bins']
+    {'0': 3, '1': 0}
+    """
+    from xml.etree import ElementTree as et
+    import yaml
+
+    items = {}
+
+    try:
+        root = et.parse(filename).getroot()
+    except et.ParseError:
+        root = None
+
+    if root is not None:
+        for elem in root.iter():
+            if 'at_least' not in elem.attrib:
+                continue
+            bins = {}
+            for child in elem:
+                if 'bin' in child.attrib:
+                    bins[child.attrib['bin']] = int(child.attrib['hits'])
+            items[elem.attrib['abs_name']] = {
+                'weight': int(elem.attrib['weight']),
+                'at_least': int(elem.attrib['at_least']),
+                'bins': bins,
+            }
+        return items
+
+    with open(filename, 'r') as stream:
+        db = yaml.safe_load(stream)
+
+    if not isinstance(db, dict):
+        raise ValueError(
+            'Coverage loader: unrecognized file format, provide yaml or xml')
+
+    for name, attrib in db.items():
+        if not isinstance(attrib, dict) or 'bins:_hits' not in attrib:
+            continue
+        items[name] = {
+            'weight': attrib['weight'],
+            'at_least': attrib['at_least'],
+            'bins': dict(attrib['bins:_hits']),
+        }
+    return items
+
+
+def coverage_closure(filename, node='', exclude=None):
+    """Measure the coverage closure of an exported or merged coverage database.
+
+    Answers the question a regression actually asks - *are we done?* - over the
+    merged database rather than over a single run: which fraction of the
+    coverage model has been closed, and precisely which bins are still open.
+
+    A bin counts as covered when it has been hit at least ``at_least`` times,
+    which is the same rule the live :class:`CoverPoint` applies, so the numbers
+    reported here match the ones the simulation reported - except that the hits
+    of all merged runs are summed.
+
+    Excluded bins are removed from *both* the size and the coverage, exactly
+    like the ``ign_bins`` of a :class:`CoverPoint`. Exclusions are applied at
+    closure time (and not at sampling time) because the usual reason to exclude
+    a bin - a formal proof that it is unreachable - is only available once the
+    regression has already run. Bins are matched by their string form, so the
+    same exclusion list works for an XML and a YAML database.
+
+    Note that the closure is recomputed uniformly from the exported bins. The
+    latching failure semantics of a :class:`CoverCheck` is not modelled: its
+    *PASS* and *FAIL* bins are reported like the bins of any other item.
+
+    Args:
+        filename (str): a coverage database in XML or YAML format.
+        node (str, optional): restrict the report to the items under this node
+            of the coverage trie (by default, the whole database).
+        exclude (dict, optional): a dictionary mapping an item name to the
+            list of its bins to be excluded from the closure.
+
+    Returns:
+        dict: a report containing the total ``size``, ``coverage`` and
+        ``cover_percentage``, the number of ``excluded`` bins, a
+        ``uncovered_bins`` dictionary mapping an item name to the list of its
+        bins which are still open (items fully covered are not listed), and an
+        ``items`` dictionary holding the same figures per item.
+
+    Example:
+
+    >>> report = coverage_closure('merged.xml',
+    ...                           exclude={'top.cg.cp1': ['7']})
+    >>> report['cover_percentage']
+    100.0
+    >>> report['uncovered_bins']
+    {}
+    """
+    items = load_coverage(filename)
+    exclude = exclude if exclude is not None else {}
+
+    total_size = 0
+    total_coverage = 0
+    total_excluded = 0
+    uncovered_bins = {}
+    per_item = {}
+
+    for name in sorted(items):
+        if not name.startswith(node):
+            continue
+
+        item = items[name]
+        excluded = set(str(ii) for ii in exclude.get(name, []))
+
+        size = 0
+        covered = 0
+        uncovered = []
+        for bin, hits in item['bins'].items():
+            if str(bin) in excluded:
+                total_excluded += 1
+                continue
+            size += item['weight']
+            if hits >= item['at_least']:
+                covered += item['weight']
+            else:
+                uncovered.append(bin)
+
+        per_item[name] = {
+            'size': size,
+            'coverage': covered,
+            'cover_percentage': (100 * covered / size) if size else 0.0,
+            'uncovered_bins': uncovered,
+        }
+        if uncovered:
+            uncovered_bins[name] = uncovered
+
+        total_size += size
+        total_coverage += covered
+
+    return {
+        'size': total_size,
+        'coverage': total_coverage,
+        'cover_percentage': (100 * total_coverage / total_size
+                             if total_size else 0.0),
+        'excluded': total_excluded,
+        'uncovered_bins': uncovered_bins,
+        'items': per_item,
+    }
 
 
 # deprecated
