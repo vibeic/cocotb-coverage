@@ -52,6 +52,7 @@ Functions:
 * :func:`~.load_coverage` - reads an exported coverage database back.
 * :func:`~.coverage_closure` - measures the closure of an exported or merged
   coverage database and lists the bins which are still uncovered.
+* :func:`~.rank_coverage` - ranks coverage runs by their unique contribution.
 """
 
 from functools import wraps
@@ -1808,6 +1809,108 @@ def coverage_closure(filename, node='', exclude=None):
         'items': per_item,
     }
 
+
+def _covered_bins(db_root):
+    """Return the set of covered-bin ``abs_name``\\ s in one XML coverage DB.
+
+    A bin is *covered* when its ``hits`` reaches the ``at_least`` threshold of
+    its parent coverpoint -- the exact rule the coverage model itself uses
+    (see :attr:`CoverPoint.coverage`). The parent threshold is looked up via
+    the bin's ``abs_name`` so the definition is independent of tag naming.
+    """
+    name_to_elem = {el.attrib['abs_name']: el for el in db_root.iter()
+                    if 'abs_name' in el.attrib}
+    covered = set()
+    for el in db_root.iter():
+        attrib = el.attrib
+        if 'hits' not in attrib or 'bin' not in attrib:
+            continue  # not a bin leaf
+        abs_name = attrib['abs_name']
+        parent_name = '.'.join(abs_name.split('.')[:-1])
+        parent = name_to_elem.get(parent_name)
+        at_least = int(parent.attrib.get('at_least', 1)) if parent is not None else 1
+        if int(attrib['hits']) >= at_least:
+            covered.add(abs_name)
+    return covered
+
+
+def rank_coverage(logger, *files):
+    """Rank/grade a set of coverage runs by their unique contribution.
+
+    Given several per-run coverage databases (as written by
+    :meth:`CoverageDB.export_to_xml`), this greedily orders the runs so each
+    step adds the most *new* covered bins to the accumulated pool -- the same
+    marginal-contribution grading commercial tools call *test ranking*. Runs
+    that add no new coverage are reported as redundant (marginal ``0``), which
+    lets a regression prune duplicate seeds. The cumulative ``coverage_pct``
+    column is the closure *trend* as runs are added in ranked order.
+
+    Ties (equal marginal contribution) break on the filename so the ranking is
+    deterministic and reproducible.
+
+    Args:
+        logger (func): a logger function (e.g. ``print`` or ``log.info``).
+        *files ((multiple) str): coverage database filenames (XML) to rank.
+
+    Returns:
+        list of dict: one entry per run, in ranked order, each with keys
+        ``rank``, ``file``, ``marginal_bins``, ``cumulative_bins``,
+        ``total_bins``, ``coverage_pct`` and ``redundant``.
+
+    Example:
+
+    >>> rank_coverage(print, 'seed1.xml', 'seed2.xml', 'seed3.xml')
+    """
+    from xml.etree import ElementTree as et
+
+    if len(files) == 0:
+        raise ValueError('Coverage ranker got no files to rank')
+
+    per_file = {}
+    for f in files:
+        try:
+            root = et.parse(f).getroot()
+        except et.ParseError as exc:
+            raise ValueError(
+                f'Coverage ranker: {f} is not a valid XML coverage DB'
+            ) from exc
+        per_file[f] = _covered_bins(root)
+
+    universe = set().union(*per_file.values()) if per_file else set()
+    total = len(universe)
+
+    remaining = dict(per_file)
+    accumulated = set()
+    ranking = []
+    rank = 0
+    while remaining:
+        # pick the run adding the most new bins; tie-break on filename
+        best_file = min(
+            remaining,
+            key=lambda f: (-len(remaining[f] - accumulated), f),
+        )
+        marginal = remaining[best_file] - accumulated
+        accumulated |= marginal
+        rank += 1
+        ranking.append({
+            'rank': rank,
+            'file': best_file,
+            'marginal_bins': len(marginal),
+            'cumulative_bins': len(accumulated),
+            'total_bins': total,
+            'coverage_pct': round(len(accumulated) * 100 / total, 2) if total else 0.0,
+            'redundant': len(marginal) == 0,
+        })
+        del remaining[best_file]
+
+    logger('Coverage test ranking (greedy marginal contribution):')
+    logger(f'{"rank":>4}  {"marginal":>8}  {"cumulative":>10}  {"cover%":>7}  file')
+    for r in ranking:
+        tag = ' (redundant)' if r['redundant'] else ''
+        logger(f'{r["rank"]:>4}  {r["marginal_bins"]:>8}  '
+               f'{r["cumulative_bins"]:>3}/{r["total_bins"]:<6}  '
+               f'{r["coverage_pct"]:>6}%  {r["file"]}{tag}')
+    return ranking
 
 # deprecated
 
