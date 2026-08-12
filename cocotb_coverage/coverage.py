@@ -1542,6 +1542,99 @@ def _merge_chunk(args):
     return out
 
 
+def _coverage_signature(filename):
+    """Return the *graft key set* of one coverage database.
+
+    This is the ``map`` step of the precondition check of
+    :func:`~.merge_coverage_parallel`, and is a module-level function for the
+    same reason as :func:`~._merge_chunk`: so that it can be pickled.
+
+    :func:`~.merge_coverage` folds every database into the *first* one, and a
+    key which is missing from that accumulator is grafted onto it. A
+    tree-reduce re-bases every chunk on the chunk's own first file, so grafting
+    is only equivalent to the serial fold when there is nothing to graft - that
+    is, when every input carries exactly the same keys. Then the merge is a
+    pure per-bin addition of hits (associative and commutative), and every item
+    attribute - ``weight``, ``at_least``, the bin labels - is taken from the
+    accumulator, which is the first file either way.
+
+    The keys returned here are therefore the keys :func:`~.merge_coverage`
+    itself compares, read from the document with no lossy projection in
+    between:
+
+    * XML: the ``abs_name`` attribute of *every* element, which is what
+      ``new_elements`` is computed from. For a bin that attribute is
+      ``<item>.bin<N>`` with ``N`` a positional counter written by
+      :meth:`CoverageDB.export_to_xml`, so what distinguishes two cover items
+      is how *many* ``<binN>`` children they have - **not** the ``bin``
+      attribute, which is only a label and is ``str(key)``, so two distinct
+      bins of one item can carry the very same one (``bins=[0, '0']``).
+      Reading the labels back through :func:`~.load_coverage` - which keys its
+      ``bins`` dict by that label - would collapse such a pair and report two
+      differently sized databases as identical.
+    * YAML: the top-level element names, which is what ``new_elements`` is
+      computed from, and per element the keys of its ``bins:_hits`` mapping,
+      which is what the hit update indexes the accumulator with.
+
+    No dictionary or set is built over the keys, so a repeated key stays
+    visible in the signature and two documents can only compare equal if they
+    carry the same keys the same number of times.
+
+    Args:
+        filename (str): a coverage database in XML or YAML format.
+
+    Returns:
+        tuple: an order-independent, comparable key set of the database, or
+        ``None`` if it cannot be read - in which case the caller must not
+        attempt the tree-reduce. The error is not raised here: the serial merge
+        the caller falls back to is the reference behaviour, errors included.
+    """
+    from xml.etree import ElementTree as et
+    import yaml
+
+    try:
+        try:
+            root = et.parse(filename).getroot()
+        except et.ParseError:
+            root = None
+
+        if root is not None:
+            # merge_coverage grafts an element whose abs_name the accumulator
+            # does not carry, so the abs_names *are* the precondition
+            names = []
+            for elem in root.iter():
+                if 'abs_name' not in elem.attrib:
+                    # merge_coverage indexes every element by abs_name, so a
+                    # document without one is a matter between that document
+                    # and the serial merge - not something to reduce over
+                    return None
+                names.append(elem.attrib['abs_name'])
+            return ('xml', tuple(sorted(names)))
+
+        with open(filename, 'r') as stream:
+            db = yaml.safe_load(stream)
+        if not isinstance(db, dict):
+            return None
+
+        items = []
+        for name, attrib in db.items():
+            if not isinstance(attrib, dict):
+                return None
+            bins = ()
+            if 'bins:_hits' in attrib:
+                if not isinstance(attrib['bins:_hits'], dict):
+                    return None
+                # repr and not str: the YAML mapping keeps a bin key's type, so
+                # 0 and '0' are two keys here, and must stay two in the
+                # signature
+                bins = tuple(sorted(repr(_bin)
+                                    for _bin in attrib['bins:_hits']))
+            items.append((repr(name), bins))
+        return ('yaml', tuple(sorted(items)))
+    except Exception:
+        return None
+
+
 def merge_coverage_parallel(logger, merged_file_name, *files, processes=None,
                             chunk_size=None, work_dir=None):
     """Merge coverage metrics in XML or YAML format using a tree-reduce.
@@ -1555,6 +1648,18 @@ def merge_coverage_parallel(logger, merged_file_name, *files, processes=None,
     The result is *identical* to the serial merge: the coverage level of a bin
     is a function of the total number of hits it received, which does not
     depend on the order or the grouping in which the databases were combined.
+
+    That equivalence holds as long as the tree-reduce never has to graft a
+    missing key onto a partial result, because the serial fold grafts onto the
+    *first* database while the tree-reduce would graft onto the first database
+    *of each chunk*. The inputs are therefore checked against the keys the
+    merge itself compares (see :func:`~._coverage_signature`) before any chunk
+    is merged. Databases which do not all carry the same keys - a regression
+    whose runs exercised different cover points, or the same cover point
+    declared with a different number of bins - and databases whose keys cannot
+    be read at all are merged by the serial :func:`~.merge_coverage` instead,
+    which is also what makes an unreadable or malformed input fail exactly the
+    way it fails there. Only the speed-up is conditional; the result never is.
 
     This is worth using for large regression rollups (many seeds, one
     testbench), where the serial merge becomes a tail-latency bottleneck. For a
@@ -1606,38 +1711,60 @@ def merge_coverage_parallel(logger, merged_file_name, *files, processes=None,
 
     suffix = os.path.splitext(merged_file_name)[1]
     own_work_dir = work_dir is None
-    if own_work_dir:
-        work_dir = tempfile.mkdtemp(prefix='cocotb_coverage_merge_')
-    else:
-        os.makedirs(work_dir, exist_ok=True)
+    created_work_dir = None
 
     round_no = 0
     try:
         with ProcessPoolExecutor(max_workers=processes) as executor:
-            while len(files) > 1:
-                chunks = [files[ii:ii + chunk_size]
-                          for ii in range(0, len(files), chunk_size)]
-                tasks = []
-                # a chunk of one is already merged - carry it to the next round
-                carried = [chunk[0] for chunk in chunks if len(chunk) == 1]
-                for idx, chunk in enumerate(chunks):
-                    if len(chunk) > 1:
-                        out = os.path.join(
-                            work_dir, 'merge_r%d_c%d%s' % (round_no, idx,
-                                                           suffix))
-                        tasks.append((out, chunk))
-                logger('Merge round %d: %d parallel partial merges' %
-                       (round_no, len(tasks)))
-                files = list(executor.map(_merge_chunk, tasks)) + carried
-                round_no += 1
+            # the tree-reduce is only equivalent to the serial left fold when
+            # every database carries the same keys - reading the key sets costs
+            # one parse per file, so it is mapped over the pool too
+            signatures = list(executor.map(_coverage_signature, files))
+            reducible = (None not in signatures
+                         and all(sig == signatures[0] for sig in signatures))
+
+            if reducible:
+                # no intermediate database is written unless the reduce runs
+                if own_work_dir:
+                    work_dir = created_work_dir = tempfile.mkdtemp(
+                        prefix='cocotb_coverage_merge_')
+                else:
+                    os.makedirs(work_dir, exist_ok=True)
+
+                while len(files) > 1:
+                    chunks = [files[ii:ii + chunk_size]
+                              for ii in range(0, len(files), chunk_size)]
+                    tasks = []
+                    # a chunk of one is already merged - carry it to the next
+                    # round
+                    carried = [chunk[0] for chunk in chunks
+                               if len(chunk) == 1]
+                    for idx, chunk in enumerate(chunks):
+                        if len(chunk) > 1:
+                            out = os.path.join(
+                                work_dir, 'merge_r%d_c%d%s' % (round_no, idx,
+                                                               suffix))
+                            tasks.append((out, chunk))
+                    logger('Merge round %d: %d parallel partial merges' %
+                           (round_no, len(tasks)))
+                    files = list(executor.map(_merge_chunk, tasks)) + carried
+                    round_no += 1
+
+        if not reducible:
+            # a chunk would have to graft a key onto a base which does not
+            # carry it, and the serial fold grafts onto a different base - the
+            # only way to stay a drop-in replacement is to be the serial merge
+            logger('Merge: the databases do not share a single key set - '
+                   'merging them serially')
+            return merge_coverage(logger, merged_file_name, *files)
 
         # the reduce produced a single database - publish it under the
         # requested name
         shutil.copyfile(files[0], merged_file_name)
         logger('Saving coverage database as %s' % merged_file_name)
     finally:
-        if own_work_dir:
-            shutil.rmtree(work_dir, ignore_errors=True)
+        if created_work_dir is not None:
+            shutil.rmtree(created_work_dir, ignore_errors=True)
 
 
 def load_coverage(filename):
